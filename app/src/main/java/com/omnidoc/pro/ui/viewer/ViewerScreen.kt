@@ -39,13 +39,13 @@ private val ColorSamePageMatch = Color(0xFFFF7A00)
 private val ColorActiveAlpha   = 0.90f
 private val ColorSamePageAlpha = 0.50f
 
-private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawHighlight(match: SearchMatch, pdfW: Float, pdfH: Float, isActive: Boolean) {
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawHighlight(match: SearchMatch, pdfW: Float, pageRenderH: Float, pageOffsetY: Float, isActive: Boolean) {
     val color = if (isActive) ColorActiveMatch.copy(alpha = ColorActiveAlpha)
                 else          ColorSamePageMatch.copy(alpha = ColorSamePageAlpha)
     val left   = match.bounds.left   * pdfW
-    val top    = match.bounds.top    * pdfH
+    val top    = pageOffsetY + match.bounds.top    * pageRenderH
     val right  = match.bounds.right  * pdfW
-    val bottom = match.bounds.bottom * pdfH
+    val bottom = pageOffsetY + match.bounds.bottom * pageRenderH
 
     drawRect(color = color, topLeft = Offset(left, top), size = Size(right - left, bottom - top))
 
@@ -249,6 +249,7 @@ fun PdfCanvas(state: ViewerUiState, vm: ViewerViewModel, onToggleUi: () -> Unit)
                             .nightMode(nightMode)
                             .pageSnap(false)
                             .pageFling(false)
+                            .onRender { _ -> }
                             .load()
                     }
                     post { pdfW = width.toFloat(); pdfH = height.toFloat() }
@@ -261,13 +262,20 @@ fun PdfCanvas(state: ViewerUiState, vm: ViewerViewModel, onToggleUi: () -> Unit)
             modifier = Modifier.fillMaxSize()
         )
 
-        if (pdfW > 0f && pdfH > 0f && state.searchResults.isNotEmpty()) {
+        if (pdfW > 0f && state.searchResults.isNotEmpty()) {
             val pageMatches = state.searchResults.filter { it.page == state.currentPage }
-            if (pageMatches.isNotEmpty()) {
+            val pageData = state.pageTextData[state.currentPage]
+            if (pageMatches.isNotEmpty() && pageData != null) {
+                val firstBox = pageData.charBoxes.firstOrNull()
+                val pagePdfW = firstBox?.pageW ?: 1f
+                val pagePdfH = firstBox?.pageH ?: 1f
+                val pageRenderH = pdfW * (pagePdfH / pagePdfW)
+                val pageOffsetY = (pdfH - pageRenderH) / 2f
+
                 androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
                     pageMatches.forEach { match ->
                         val isActive = state.searchResults.indexOf(match) == state.currentSearchIndex
-                        drawHighlight(match, pdfW, pdfH, isActive)
+                        drawHighlight(match, pdfW, pageRenderH, pageOffsetY, isActive)
                     }
                 }
             }

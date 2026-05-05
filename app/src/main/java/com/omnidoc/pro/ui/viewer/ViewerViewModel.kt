@@ -29,10 +29,8 @@ import javax.inject.Inject
 
 data class SearchMatch(
     val page: Int,
-    val lineIndex: Int,
-    val charOffset: Int,
-    val queryLength: Int,
-    val bounds: RectF
+    val bounds: RectF,
+    val snippet: String = ""
 )
 
 data class ViewerUiState(
@@ -50,7 +48,7 @@ data class ViewerUiState(
     val isTextIndexing: Boolean = false, val textIndexProgress: Int = 0,
     // UI
     val bookmarks: Set<Int> = emptySet(), val isNightMode: Boolean = false,
-    val pdfTextPages: Map<Int, String> = emptyMap(),
+    val pageTextData: Map<Int, PageTextData> = emptyMap(),
     // Editing
     val isEditMode: Boolean = false, val editedDocx: MutableList<DocParagraph>? = null,
     val editedXlsx: MutableList<MutableList<MutableList<CellData>>>? = null,
@@ -193,7 +191,7 @@ class ViewerViewModel @Inject constructor(
 
     private fun startTextIndexingIfNeeded() {
         val s = _state.value
-        if (s.pdfTextPages.isNotEmpty() || s.isTextIndexing) return
+        if (s.pageTextData.isNotEmpty() || s.isTextIndexing) return
         val file = currentFile ?: return
         if (s.totalPages == 0) return
 
@@ -201,7 +199,7 @@ class ViewerViewModel @Inject constructor(
 
         textJob?.cancel()
         textJob = viewModelScope.launch(Dispatchers.IO) {
-            val textMap = mutableMapOf<Int, String>()
+            val textMap = mutableMapOf<Int, PageTextData>()
             var document: com.tom_roush.pdfbox.pdmodel.PDDocument? = null
 
             try {
@@ -209,7 +207,9 @@ class ViewerViewModel @Inject constructor(
                     file,
                     com.tom_roush.pdfbox.io.MemoryUsageSetting.setupTempFileOnly()
                 )
-                val stripper = com.tom_roush.pdfbox.text.PDFTextStripper()
+                val extractor = PdfTextExtractor()
+                extractor.sortByPosition = true
+                extractor.addMoreFormatting = false
                 val batchSize = 5
 
                 for (pageNum in 1..s.totalPages) {
@@ -224,21 +224,31 @@ class ViewerViewModel @Inject constructor(
                     }
 
                     try {
-                        stripper.startPage = pageNum
-                        stripper.endPage = pageNum
-                        val pageText = stripper.getText(document)
-                        if (pageText.isNotBlank()) textMap[pageNum] = pageText.trim()
+                        val pdPage = document.getPage(pageNum - 1)
+                        val pageW  = pdPage.mediaBox.width
+                        val pageH  = pdPage.mediaBox.height
+
+                        extractor.clearChars()
+                        extractor.setPageDimensions(pageW, pageH)
+                        extractor.startPage = pageNum
+                        extractor.endPage = pageNum
+                        val plainText = extractor.getText(document)
+                        val charBoxes = extractor.chars
+
+                        if (plainText.isNotBlank() || charBoxes.isNotEmpty()) {
+                            textMap[pageNum] = PageTextData(plainText.trim(), charBoxes)
+                        }
                     } catch (e: Exception) {}
 
                     if (pageNum % batchSize == 0 || pageNum == s.totalPages) {
                         val snapshot = HashMap(textMap)
-                        _state.update { it.copy(pdfTextPages = snapshot, textIndexProgress = pageNum) }
+                        _state.update { it.copy(pageTextData = snapshot, textIndexProgress = pageNum) }
                         delay(10)
                     }
                 }
             } catch (e: Exception) {} finally {
                 try { document?.close() } catch (_: Exception) {}
-                if (textMap.isNotEmpty()) _state.update { it.copy(pdfTextPages = textMap, isTextIndexing = false) }
+                if (textMap.isNotEmpty()) _state.update { it.copy(pageTextData = textMap, isTextIndexing = false) }
                 else _state.update { it.copy(isTextIndexing = false) }
             }
         }
@@ -337,23 +347,27 @@ class ViewerViewModel @Inject constructor(
             s.pptxContent != null -> s.pptxContent.slides.joinToString("\n\n") { "--- ${it.title} ---\n${it.bullets.joinToString("\n")}" }
             s.xlsxContent != null -> s.xlsxContent.sheets.joinToString("\n\n") { sh -> sh.name + "\n" + sh.rows.joinToString("\n") { r -> r.joinToString("\t") { it.value } } }
             s.textContent != null -> s.textContent
-            s.pdfTextPages.isNotEmpty() -> s.pdfTextPages.entries.sortedBy { it.key }.joinToString("\n\n") { "--- Page ${it.key} ---\n${it.value}" }
+            s.pageTextData.isNotEmpty() -> s.pageTextData.entries.sortedBy { it.key }.joinToString("\n\n") { "--- Page ${it.key} ---\n${it.value.plainText}" }
             else -> ""
         }
     }
 
     // ── SEARCH ──
-    private fun computeBounds(lineIdx: Int, totalLines: Int, charOffset: Int, queryLen: Int, lineLen: Int): RectF {
-        val lh = 1f / totalLines.coerceAtLeast(1)
-        val top = lineIdx * lh
-        val bottom = top + lh
-        val sl = lineLen.coerceAtLeast(1).toFloat()
-        return RectF(
-            (charOffset / sl).coerceIn(0f, 1f),
-            top.coerceIn(0f, 1f),
-            ((charOffset + queryLen) / sl).coerceIn(0f, 1f),
-            bottom.coerceIn(0f, 1f)
-        )
+    private fun unionNormRect(boxes: List<PdfTextExtractor.CharBox>): RectF? {
+        if (boxes.isEmpty()) return null
+        var left   = Float.MAX_VALUE
+        var top    = Float.MAX_VALUE
+        var right  = Float.MIN_VALUE
+        var bottom = Float.MIN_VALUE
+
+        boxes.forEach { box ->
+            val r = box.toNormRect()
+            if (r.left   < left)   left   = r.left
+            if (r.top    < top)    top     = r.top
+            if (r.right  > right)  right   = r.right
+            if (r.bottom > bottom) bottom  = r.bottom
+        }
+        return if (left < right && top < bottom) RectF(left, top, right, bottom) else null
     }
 
     fun setSearchQuery(q: String) {
@@ -367,26 +381,28 @@ class ViewerViewModel @Inject constructor(
         if (q.isEmpty()) { _state.update { it.copy(searchResults = emptyList(), currentSearchIndex = -1) }; return }
 
         // PDF text search
-        if (s.pdfTextPages.isNotEmpty()) {
-            for ((page, rawText) in s.pdfTextPages.entries.sortedBy { it.key }) {
-                val lines = rawText.split('\n')
-                lines.forEachIndexed { lineIdx, line ->
-                    val lowerLine = line.lowercase()
-                    var pos = 0
-                    while (true) {
-                        pos = lowerLine.indexOf(q, pos)
-                        if (pos < 0) break
-                        results.add(
-                            SearchMatch(
-                                page = page,
-                                lineIndex = lineIdx,
-                                charOffset = pos,
-                                queryLength = q.length,
-                                bounds = computeBounds(lineIdx, lines.size, pos, q.length, line.length)
-                            )
-                        )
-                        pos += q.length.coerceAtLeast(1)
+        if (s.pageTextData.isNotEmpty()) {
+            val qLen = q.length
+            for ((page, data) in s.pageTextData.entries.sortedBy { it.key }) {
+                val chars = data.charBoxes
+                if (chars.size < qLen) continue
+
+                val charString = chars.joinToString("") { it.char }.lowercase()
+                var pos = 0
+                while (pos <= charString.length - qLen) {
+                    val foundAt = charString.indexOf(q, pos)
+                    if (foundAt < 0) break
+
+                    val matchedBoxes = chars.subList(foundAt, (foundAt + qLen).coerceAtMost(chars.size))
+                    val unionRect    = unionNormRect(matchedBoxes)
+
+                    if (unionRect != null) {
+                        val snippetStart = (foundAt - 15).coerceAtLeast(0)
+                        val snippetEnd   = (foundAt + qLen + 15).coerceAtMost(chars.size)
+                        val snippet      = chars.subList(snippetStart, snippetEnd).joinToString("") { it.char }
+                        results.add(SearchMatch(page = page, bounds = unionRect, snippet = snippet))
                     }
+                    pos = foundAt + qLen.coerceAtLeast(1)
                 }
             }
         }
@@ -394,17 +410,17 @@ class ViewerViewModel @Inject constructor(
         // PPTX search
         s.pptxContent?.slides?.forEach { sl ->
             val text = (sl.title + " " + sl.bullets.joinToString(" ")).lowercase()
-            var idx = 0; while (true) { idx = text.indexOf(q, idx); if (idx < 0) break; results.add(SearchMatch(sl.slideNumber, 0, idx, q.length, RectF())); idx += q.length.coerceAtLeast(1) }
+            var idx = 0; while (true) { idx = text.indexOf(q, idx); if (idx < 0) break; results.add(SearchMatch(sl.slideNumber, RectF())); idx += q.length.coerceAtLeast(1) }
         }
         // DOCX search
         s.docxContent?.paragraphs?.forEachIndexed { i, p ->
             val text = p.text.lowercase(); var idx = 0
-            while (true) { idx = text.indexOf(q, idx); if (idx < 0) break; results.add(SearchMatch(i + 1, 0, idx, q.length, RectF())); idx += q.length.coerceAtLeast(1) }
+            while (true) { idx = text.indexOf(q, idx); if (idx < 0) break; results.add(SearchMatch(i + 1, RectF())); idx += q.length.coerceAtLeast(1) }
         }
         // XLSX search
         s.xlsxContent?.sheets?.getOrNull(s.currentSheet)?.rows?.forEachIndexed { i, row ->
             row.forEach { cell -> val text = cell.value.lowercase(); var idx = 0
-                while (true) { idx = text.indexOf(q, idx); if (idx < 0) break; results.add(SearchMatch(i + 1, 0, idx, q.length, RectF())); idx += q.length.coerceAtLeast(1) } }
+                while (true) { idx = text.indexOf(q, idx); if (idx < 0) break; results.add(SearchMatch(i + 1, RectF())); idx += q.length.coerceAtLeast(1) } }
         }
 
         _state.update { it.copy(searchResults = results, currentSearchIndex = if (results.isNotEmpty()) 0 else -1) }
